@@ -2734,7 +2734,7 @@ window.addEventListener('resize', () => { if (fnd.open) placeFind(); });
 
 /* ================= welcome note (first launch, and Settings › About Midad) ================= */
 const LS_WELCOME = 'midad.welcomed';
-const WELCOME_SIGN = 'Abdullrhman Asaad';
+const WELCOME_SIGN = 'Abdullrhman Asaad', WELCOME_SIGN_AR = 'عبدالرحمن أسعد';
 function showWelcome(force) {
   if (!force) { try { if (localStorage.getItem(LS_WELCOME)) return; } catch (e) { return; } }
   if (document.querySelector('.welcome')) return;
@@ -2748,7 +2748,7 @@ function showWelcome(force) {
       'مداد مجاني بالكامل وبلا إعلانات، ولا يتتبعك ولا يبيع بياناتك أبداً. وإن سجّلت الدخول للمزامنة، تُحفظ نصوصك فقط لتصل إلى أجهزتك الأخرى.',
       'صُنع مداد لدعم كتّاب السيناريو العرب والقصص العربية. وكل ما أطلبه أن تذكرني في مشروعك بالطريقة التي تختارها.',
       'شكراً لاستخدامك مداد، ولا تتردد في أن تُبدع!'
-    ], WELCOME_SIGN)}
+    ], WELCOME_SIGN_AR)}
     <hr style="border:0;border-top:1px solid var(--line);margin:0">
     ${block('ltr', 'en', 'Welcome to Midad', [
       'Midad is completely free, with no ads. It doesn’t track you and never sells your data. If you sign in to sync, your scripts are stored only so they can reach your other devices.',

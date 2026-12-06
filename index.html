@@ -605,6 +605,134 @@ function stopCloud() {
   cloud.unsub = null; cloud.col = null; cloud.ready = false; clearTimeout(cloud.timer);
 }
 
+/* ---------- end-to-end encryption for synced scripts ----------
+   Each account has one random 256-bit script key. It never leaves a device unencrypted:
+   Firebase only holds it wrapped (AES-GCM) with a key derived from the person's sync
+   passphrase (PBKDF2-SHA-256, 600k rounds). Scripts and their titles are encrypted with
+   the script key before upload, so the project owner and Google see only ciphertext. */
+const LS_KEY_PREFIX = 'midad.synckey.';
+const KDF_ITER = 600000;
+const te = new TextEncoder(), td = new TextDecoder();
+const b64e = buf => { const a = buf instanceof Uint8Array ? buf : new Uint8Array(buf); let s = ''; for (let i = 0; i < a.length; i += 0x8000) s += String.fromCharCode.apply(null, a.subarray(i, i + 0x8000)); return btoa(s); };
+const b64d = str => Uint8Array.from(atob(str), c => c.charCodeAt(0));
+const rnd = n => crypto.getRandomValues(new Uint8Array(n));
+const hasCrypto = () => !!(window.crypto && crypto.subtle && crypto.getRandomValues);
+async function deriveKek(pass, salt, iter) {
+  const base = await crypto.subtle.importKey('raw', te.encode(String(pass).normalize('NFC')), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: iter, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+async function encBytes(key, bytes) { const iv = rnd(12); const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, bytes)); const out = new Uint8Array(12 + ct.length); out.set(iv); out.set(ct, 12); return out; }
+async function decBytes(key, data) { return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: data.slice(0, 12) }, key, data.slice(12))); }
+const loadSyncKey = uid => { try { const j = JSON.parse(localStorage.getItem(LS_KEY_PREFIX + uid) || 'null'); return j && j.id && j.raw ? j : null; } catch (e) { return null; } };
+const saveSyncKey = (uid, k) => { try { localStorage.setItem(LS_KEY_PREFIX + uid, JSON.stringify(k)); } catch (e) {} };
+const dropSyncKey = uid => { try { localStorage.removeItem(LS_KEY_PREFIX + uid); } catch (e) {} };
+async function useSyncKey(k) { cloud.key = await crypto.subtle.importKey('raw', b64d(k.raw), { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']); cloud.keyId = k.id; }
+const keyRef = user => fsCollection(fb.F, fb.fs, 'users/' + user.uid + '/meta').doc('crypto');
+const scriptsCol = user => fsCollection(fb.F, fb.fs, 'users/' + user.uid + '/scripts');
+async function wrapKey(rawB64, pass) {
+  const salt = rnd(16), kek = await deriveKek(pass, salt, KDF_ITER);
+  return { salt: b64e(salt), iter: KDF_ITER, wrapped: b64e(await encBytes(kek, b64d(rawB64))) };
+}
+async function createSyncKey(user, pass, isReset) {
+  const k = { id: b64e(rnd(9)).replace(/[+/=]/g, ''), raw: b64e(rnd(32)) };
+  await keyRef(user).set({ v: 1, id: k.id, ...(await wrapKey(k.raw, pass)), createdAt: Date.now() });
+  saveSyncKey(user.uid, k); await useSyncKey(k);
+  if (isReset) cloud.resetPending = true;
+  startCloud(scriptsCol(user));
+}
+async function unlockSyncKey(user, pass, kd) {
+  const kek = await deriveKek(pass, b64d(kd.salt), kd.iter || KDF_ITER);
+  const raw = await decBytes(kek, b64d(kd.wrapped));   // throws on a wrong passphrase
+  const k = { id: kd.id, raw: b64e(raw) };
+  saveSyncKey(user.uid, k); await useSyncKey(k);
+  startCloud(scriptsCol(user));
+}
+async function changeSyncPass(user, pass) {
+  const k = loadSyncKey(user.uid); if (!k) throw new Error('nokey');
+  await keyRef(user).set({ v: 1, id: k.id, ...(await wrapKey(k.raw, pass)), createdAt: Date.now() });
+}
+// after sign-in: find the account's key, or ask for the passphrase; sync never starts without a key
+async function unlockFor(user) {
+  cloud.key = null; cloud.keyId = null;
+  if (!hasCrypto()) { cloud.state = 'nocrypto'; refreshStatus(); return; }
+  cloud.state = 'keycheck'; refreshStatus();
+  const local = loadSyncKey(user.uid);
+  let kd;
+  try { const d = await keyRef(user).get(); kd = d.exists ? d.data() : null; }
+  catch (e) { if (local) { await useSyncKey(local); startCloud(scriptsCol(user)); } else { cloud.state = 'offline'; refreshStatus(); } return; }
+  if (fb.user !== user) return;
+  if (!kd) { cloud.state = 'locked'; cloud.lockMode = 'create'; refreshStatus(); openPassphrase('create'); return; }
+  if (local && local.id === kd.id) { await useSyncKey(local); startCloud(scriptsCol(user)); return; }
+  if (local) dropSyncKey(user.uid);
+  cloud.state = 'locked'; cloud.lockMode = 'unlock'; cloud.keyDoc = kd; refreshStatus(); openPassphrase('unlock');
+}
+// another device reset the passphrase: this device's key no longer opens the account
+const checkKeyChanged = debounce(async () => {
+  const user = fb.user; if (!user || !cloud.keyId) return;
+  try {
+    const d = await keyRef(user).get(); const kd = d.exists ? d.data() : null;
+    if (kd && kd.id !== cloud.keyId) {
+      dropSyncKey(user.uid); stopCloud(); cloud.key = null; cloud.keyId = null;
+      cloud.state = 'locked'; cloud.lockMode = 'unlock'; cloud.keyDoc = kd; refreshStatus();
+      toast(L('تغيّرت عبارة مرور المزامنة من جهاز آخر. أدخل العبارة الجديدة.', 'The sync passphrase was reset on another device. Enter the new one.'));
+      openPassphrase('unlock');
+    }
+  } catch (e) {}
+}, 1500);
+function openPassphrase(mode) {
+  if (!fb.user || document.querySelector('.ppdlg')) return;
+  const sc = document.createElement('div'); sc.className = 'scrim ppdlg';
+  const form = m => {
+    const create = m === 'create' || m === 'reset2' || m === 'change';
+    const title = m === 'change' ? L('تغيير عبارة مرور المزامنة', 'Change sync passphrase') : m === 'reset1' ? L('إعادة تعيين عبارة المرور', 'Reset the passphrase') : create ? L('عبارة مرور المزامنة', 'Sync passphrase') : L('افتح نصوصك المتزامنة', 'Unlock your synced scripts');
+    let body;
+    if (m === 'reset1') body = `<p style="margin:0;line-height:1.8">${L('إن نسيت العبارة فلا يمكن لأحد فتح النسخ المقفلة في حسابك، ولا حتى صاحب التطبيق.', 'If the passphrase is forgotten, no one can open the locked copies in your account, not even the app’s maker.')}</p>
+      <p style="margin:0;line-height:1.8">${L('إعادة التعيين تحذف تلك النسخ من الحساب، ثم ترفع النصوص الموجودة على هذا الجهاز من جديد بعبارة جديدة. النصوص الموجودة على أجهزة أخرى فقط ستُفقد من الحساب.', 'Resetting removes those copies from your account, then uploads the scripts on this device again with a new passphrase. Scripts that exist only on other devices will be lost from your account.')}</p>`;
+    else if (create) body = `<p style="margin:0;line-height:1.8">${m === 'change' ? L('اختر عبارة جديدة. أجهزتك المفتوحة تبقى متزامنة، والأجهزة الجديدة ستطلب العبارة الجديدة.', 'Choose a new passphrase. Your signed-in devices stay in sync; new devices will ask for the new one.') : L('تُقفَل نصوصك على جهازك قبل رفعها، فلا يقرؤها أحد غيرك، ولا حتى صاحب التطبيق. ستكتب هذه العبارة مرة واحدة على كل جهاز جديد.', 'Your scripts are locked on your device before they upload, so no one else can read them, not even the app’s maker. You’ll type this once on each new device.')}</p>
+      <p style="margin:0;line-height:1.8;color:var(--accent)">${L('لا يمكن استعادة هذه العبارة إن نسيتها. ستبقى نصوصك على أجهزتك، لكن النسخة المحفوظة في الحساب لن تُفتح.', 'This passphrase can’t be recovered. If you forget it, your scripts stay on your devices, but the copy in your account can’t be opened.')}</p>
+      <label>${L('العبارة (٨ أحرف على الأقل)', 'Passphrase (at least 8 characters)')}<input id="pp1" type="password" autocomplete="new-password" dir="auto"></label>
+      <label>${L('أعد كتابتها', 'Type it again')}<input id="pp2" type="password" autocomplete="new-password" dir="auto"></label>`;
+    else body = `<p style="margin:0;line-height:1.8">${L('نصوصك في الحساب مقفلة بعبارة مرور المزامنة. اكتبها مرة واحدة على هذا الجهاز.', 'Your scripts in your account are locked with your sync passphrase. Enter it once on this device.')}</p>
+      <label>${L('عبارة مرور المزامنة', 'Sync passphrase')}<input id="pp1" type="password" autocomplete="current-password" dir="auto"></label>`;
+    const btns = m === 'reset1' ? `<button type="button" class="tbtn" data-pp="back">${L('رجوع', 'Back')}</button><button type="button" class="tbtn primary" data-pp="reset-go">${L('إعادة التعيين', 'Reset')}</button>`
+      : m === 'unlock' ? `<button type="button" class="tbtn" data-pp="forgot">${L('نسيت العبارة', 'Forgot it')}</button><span style="flex:1"></span><button type="button" class="tbtn" data-pp="later">${L('لاحقاً', 'Later')}</button><button type="submit" class="tbtn primary">${L('فتح', 'Unlock')}</button>`
+      : `<button type="button" class="tbtn" data-pp="later">${m === 'change' ? L('إلغاء', 'Cancel') : L('لاحقاً', 'Later')}</button><button type="submit" class="tbtn primary">${L('حفظ', 'Save')}</button>`;
+    return `<form class="dlg" dir="${uiDir()}" data-mode="${m}"><h3>🔒 ${title}</h3>${body}<p class="side-note" id="ppMsg" style="padding:0;color:var(--accent)" role="alert"></p><div class="row-btns" style="flex-wrap:wrap">${btns}</div></form>`;
+  };
+  const show = m => { sc.innerHTML = form(m); const f = sc.querySelector('#pp1'); (f || sc.querySelector('button')).focus(); };
+  show(mode);
+  document.body.appendChild(sc);
+  const msg = t => { const m = sc.querySelector('#ppMsg'); if (m) m.textContent = t; };
+  const close = () => sc.remove();
+  const busy = on => sc.querySelectorAll('button, input').forEach(x => x.disabled = on);
+  sc.addEventListener('click', e => {
+    const b = e.target.closest('[data-pp]'); if (!b) return;
+    const a = b.dataset.pp;
+    if (a === 'later') { close(); refreshStatus(); }
+    else if (a === 'forgot') show('reset1');
+    else if (a === 'back') show('unlock');
+    else if (a === 'reset-go') show('reset2');
+  });
+  sc.addEventListener('submit', async e => {
+    e.preventDefault();
+    const m = sc.querySelector('form').dataset.mode, user = fb.user; if (!user) return close();
+    const p1 = sc.querySelector('#pp1').value, p2 = sc.querySelector('#pp2') ? sc.querySelector('#pp2').value : null;
+    if (p2 !== null) {
+      if (p1.length < 8) return msg(L('العبارة قصيرة: ٨ أحرف على الأقل.', 'Too short: use at least 8 characters.'));
+      if (p1 !== p2) return msg(L('العبارتان غير متطابقتين.', 'The two entries don’t match.'));
+    }
+    busy(true); msg(L('لحظة…', 'One moment…'));
+    try {
+      if (m === 'unlock') { await unlockSyncKey(user, p1, cloud.keyDoc); close(); toast(L('فُتحت نصوصك، وبدأت المزامنة', 'Unlocked. Syncing started.')); }
+      else if (m === 'change') { await changeSyncPass(user, p1); close(); toast(L('تغيّرت عبارة مرور المزامنة', 'Sync passphrase changed')); }
+      else { await createSyncKey(user, p1, m === 'reset2'); close(); toast(L('النصوص مشفّرة الآن قبل رفعها. بدأت المزامنة.', 'Scripts are now encrypted before upload. Syncing started.')); }
+    } catch (er) {
+      busy(false);
+      msg(m === 'unlock' && er && er.name === 'OperationError' ? L('العبارة غير صحيحة.', 'That passphrase is not correct.') : !navigator.onLine ? L('لا يوجد اتصال. حاول عند عودة الإنترنت.', 'No connection. Try again when you’re online.') : L('تعذّر الحفظ. حاول مجدداً.', 'Could not save. Try again.'));
+    }
+  });
+}
+
 /* ---------- installable app: Firebase account + Firestore ---------- */
 const LS_FB = 'midad.fbconfig';
 const fb = { F: null, app: null, auth: null, fs: null, user: null, cfg: null };
@@ -642,8 +770,8 @@ function initPwa() {
   cloud.state = 'signedout';
   fb.F.onAuthStateChanged(fb.auth, user => {
     fb.user = user;
-    if (user) startCloud(fsCollection(fb.F, fb.fs, 'users/' + user.uid + '/scripts'));
-    else { stopCloud(); cloud.state = 'signedout'; refreshStatus(); }
+    if (user) unlockFor(user);
+    else { stopCloud(); cloud.key = null; cloud.keyId = null; cloud.state = 'signedout'; refreshStatus(); }
   });
 }
 const AUTH_ERR = {
@@ -676,7 +804,7 @@ function openSignIn() {
       if (kind === 'reset') { await fb.F.sendPasswordResetEmail(fb.auth, email); msg(L('أُرسل رابط تغيير كلمة المرور إلى بريدك.', 'A password reset link was sent to your email.')); return; }
       if (kind === 'create') await fb.F.createUserWithEmailAndPassword(fb.auth, email, pass);
       else await fb.F.signInWithEmailAndPassword(fb.auth, email, pass);
-      sc.remove(); toast(kind === 'create' ? L('أُنشئ حسابك، وبدأت المزامنة', 'Account created. Syncing started.') : L('سُجّل الدخول، وبدأت المزامنة', 'Signed in. Syncing started.'));
+      sc.remove(); toast(kind === 'create' ? L('أُنشئ حسابك', 'Account created') : L('سُجّل الدخول', 'Signed in'));
     } catch (e) { const m = AUTH_ERR[e && e.code]; msg(m ? L(m[0], m[1]) : (L('تعذّر الدخول', 'Could not sign in') + (e && e.code ? ' (' + e.code + ')' : ''))); }
   };
   sc.addEventListener('click', e => { if (e.target === sc) sc.remove(); const b = e.target.closest('[data-a]'); if (b) run(b.dataset.a); });
@@ -754,7 +882,13 @@ async function mergeRemote(docs, definitive) {
   if (!store.scripts.some(s => s.id === store.curId)) { store.curId = store.scripts[0].id; curChanged = true; }
   if (definitive && !cloud.ready) {
     cloud.ready = true;
-    store.scripts.forEach(s => { if (!cloud.remote.has(s.id)) s.syncedAt = 0; if (unsynced(s)) cloud.dirty.add(s.id); });
+    const encOk = r => BUILD !== 'pwa' || (r && r.enc && r.k === cloud.keyId);
+    store.scripts.forEach(s => { const r = cloud.remote.get(s.id); if (!r || !encOk(r)) s.syncedAt = 0; if (unsynced(s)) cloud.dirty.add(s.id); });
+    if (BUILD === 'pwa') {
+      // after a reset: copies locked with the old passphrase that aren't on this device are removed
+      if (cloud.resetPending) cloud.remote.forEach((r, id) => { if (!r.deleted && r.enc && r.k !== cloud.keyId && !store.scripts.some(s => s.id === id) && !store.tombs.some(t => t.id === id)) store.tombs.push({ id, at: Date.now(), reset: true }); });
+      scrubDeleted();
+    }
     scheduleFlush(300);
     if (cloud.state === 'sync') cloud.state = 'on';
   }
@@ -762,9 +896,25 @@ async function mergeRemote(docs, definitive) {
   if (curChanged) rerenderKeepCaret(); else if (libChanged) renderSide();
   refreshStatus();
 }
+// deleted scripts from before encryption may still have readable pieces: blank them once
+let scrubbing = false;
+async function scrubDeleted() {
+  if (scrubbing || !cloud.col) return; scrubbing = true;
+  try {
+    for (const [id, r] of cloud.remote) {
+      if (!r.deleted || r.scrubbed) continue;
+      const ref = cloud.col.doc(id);
+      for (let k = 0; k < 200; k++) { const d = await ref.collection('c').doc(String(k)).get(); if (!d.exists) break; if ((d.data() || {}).s) await ref.collection('c').doc(String(k)).set({ h: '', s: '' }); }
+      await ref.set({ v: 3, deleted: true, scrubbed: true, updatedAt: r.updatedAt || 0, dev: r.dev || DEV });
+      cloud.remote.set(id, { ...r, scrubbed: true });
+    }
+  } catch (e) {} finally { scrubbing = false; }
+}
 async function applyRemote(id, v) {
   const local = store.scripts.find(s => s.id === id);
   if (v.deleted) {
+    // removed from the account by a passphrase reset elsewhere: keep this device's copy and upload it again after unlocking
+    if (v.reset) { if (local) { local.syncedAt = 0; cloud.dirty.add(local.id); } return false; }
     if (local && !unsynced(local)) { store.scripts = store.scripts.filter(s => s !== local); return true; }
     return false;
   }
@@ -789,22 +939,28 @@ async function applyRemote(id, v) {
 }
 async function fetchBody(id, v) {
   if (typeof v.body === 'string') { try { return JSON.parse(v.body); } catch (e) { return null; } }  // earlier format
+  if (v.enc) { if (!cloud.key) return null; if (v.k !== cloud.keyId) { if (!cloud.resetPending) checkKeyChanged(); return null; } }
   const n = v.n || 0; if (!n || !Array.isArray(v.h)) return null;
   const ref = cloud.col.doc(id);
   try {
     const parts = await Promise.all(Array.from({ length: n }, (_, k) => ref.collection('c').doc(String(k)).get()));
     let str = '';
     for (let k = 0; k < n; k++) { const d = parts[k].exists ? parts[k].data() : null; if (!d || d.h !== v.h[k]) return null; str += d.s; }
+    if (v.enc) str = td.decode(await decBytes(cloud.key, b64d(str)));
     const sc = JSON.parse(str); cloud.sent.set(id, v.h.slice()); return sc;
   } catch (e) { return null; }
 }
+const blankChunks = async (ref, from, to) => { for (let k = from; k < to; k++) await ref.collection('c').doc(String(k)).set({ h: '', s: '' }); };
 async function flushCloud() {
   if (!cloud.col || !cloud.ready || cloud.flushing) return;
+  if (BUILD === 'pwa' && !cloud.key) return;   // never upload readable text
   if (!navigator.onLine) { cloud.state = 'offline'; refreshStatus(); return; }
   cloud.flushing = true; cloud.state = 'sync'; refreshStatus();
   try {
     for (const t of store.tombs.slice()) {
-      await cloud.col.doc(t.id).set({ v: 2, deleted: true, updatedAt: t.at, dev: DEV });
+      const ref = cloud.col.doc(t.id), old = cloud.remote.get(t.id);
+      if (BUILD === 'pwa') await blankChunks(ref, 0, (old && old.n) || 0);
+      await ref.set(t.reset ? { v: 3, deleted: true, scrubbed: true, reset: true, updatedAt: t.at, dev: DEV } : { v: 3, deleted: true, scrubbed: true, updatedAt: t.at, dev: DEV });
       cloud.seen.set(t.id, String(t.at) + 'x' + DEV);
       store.tombs = store.tombs.filter(x => x !== t); saveLocal();
     }
@@ -812,13 +968,16 @@ async function flushCloud() {
       cloud.dirty.delete(id);
       const s = store.scripts.find(x => x.id === id);
       if (!s || !unsynced(s)) continue;
-      const at = s.updatedAt, parts = chunksOf(bodyOf(s)), hs = parts.map(hash), prev = cloud.sent.get(id) || [];
+      const at = s.updatedAt, enc = BUILD === 'pwa';
+      const body = enc ? b64e(await encBytes(cloud.key, te.encode(bodyOf(s)))) : bodyOf(s);
+      const parts = chunksOf(body), hs = parts.map(hash), prev = cloud.sent.get(id) || [], old = cloud.remote.get(id);
       try {
         const ref = cloud.col.doc(id);
         for (let k = 0; k < parts.length; k++) if (prev[k] !== hs[k]) await ref.collection('c').doc(String(k)).set({ h: hs[k], s: parts[k] });
-        await ref.set({ v: 2, title: s.title || '', mode: s.mode, updatedAt: at, dev: DEV, n: parts.length, h: hs });
+        await ref.set(enc ? { v: 3, enc: 1, k: cloud.keyId, updatedAt: at, dev: DEV, n: parts.length, h: hs } : { v: 2, title: s.title || '', mode: s.mode, updatedAt: at, dev: DEV, n: parts.length, h: hs });
+        if (enc && old && old.n > parts.length) await blankChunks(ref, parts.length, old.n);   // wipe leftover pieces of an older copy
       } catch (e) { cloud.dirty.add(id); throw e; }
-      cloud.sent.set(id, hs); cloud.seen.set(id, String(at) + DEV); cloud.remote.set(id, { updatedAt: at });
+      cloud.sent.set(id, hs); cloud.seen.set(id, String(at) + DEV); cloud.remote.set(id, enc ? { updatedAt: at, n: parts.length, enc: 1, k: cloud.keyId } : { updatedAt: at });
       s.syncedAt = at; saveLocal();
       if (unsynced(s)) cloud.dirty.add(id);
     }
@@ -841,13 +1000,16 @@ function syncInfo() {
   if (BUILD === 'offline') return [L('نسخة دون اتصال', 'Offline copy'), 'warn', L('هذه نسخة تعمل دون إنترنت، ونصوصها محفوظة في هذا المتصفح على هذا الجهاز فقط. لنقل تعديلاتك إلى حسابك: صدّر «نسخة احتياطية» من هنا، ثم استوردها في تطبيق مداد وسيُدمج كل نص مع نسخته.', 'This copy works without internet, and its scripts are saved in this browser on this device only. To bring your edits to your account, export a backup here and import it in the Midad app; each script merges with its match.')];
   if (!localOk) return [L('تعذّر الحفظ', 'Could not save'), 'err', L('المتصفح رفض الحفظ المحلي (ربما لأن المساحة ممتلئة أو التصفح خاص). صدّر نسخة احتياطية الآن حتى لا تفقد عملك.', 'The browser refused to save (storage may be full or this is a private window). Export a backup now so you do not lose work.')];
   if (BUILD === 'pwa' && cloud.state === 'setup') return [L('المزامنة غير مفعّلة', 'Sync is off'), 'warn', L('نصوصك محفوظة على هذا الجهاز ويعمل التطبيق دون إنترنت. لتصل النصوص إلى أجهزتك الأخرى، فعّل المزامنة مرة واحدة بمشروع Firebase مجاني.', 'Your scripts are saved on this device and the app works offline. To get them on your other devices, turn on sync once with a free Firebase project.')];
+  if (BUILD === 'pwa' && fb.user && cloud.state === 'locked') return [L('المزامنة مقفلة', 'Sync is locked'), 'warn', cloud.lockMode === 'create' ? L('اختر عبارة مرور للمزامنة. تُشفَّر نصوصك بها على جهازك قبل رفعها، فلا يقرؤها أحد غيرك، ولا حتى صاحب التطبيق.', 'Choose a sync passphrase. Your scripts are encrypted with it on your device before upload, so no one else can read them, not even the app’s maker.') : L('نصوصك في الحساب مشفّرة. أدخل عبارة مرور المزامنة لفتحها على هذا الجهاز. نصوصك المحلية محفوظة كما هي.', 'Your scripts in your account are encrypted. Enter your sync passphrase to open them on this device. Your local scripts are safe.')];
+  if (BUILD === 'pwa' && fb.user && cloud.state === 'nocrypto') return [L('المزامنة غير متاحة هنا', 'Sync unavailable here'), 'warn', L('هذا المتصفح لا يدعم التشفير المطلوب، لذلك لا تُرفع النصوص. حدّث المتصفح أو استخدم جهازاً آخر.', 'This browser lacks the encryption the app needs, so nothing is uploaded. Update the browser or use another device.')];
+  if (BUILD === 'pwa' && fb.user && cloud.state === 'keycheck') return [L('جارٍ فتح المزامنة…', 'Unlocking sync…'), 'busy', L('يتحقق من مفتاح التشفير.', 'Checking the encryption key.')];
   if (BUILD === 'pwa' && !cloud.col) return [L('سجّل الدخول للمزامنة', 'Sign in to sync'), 'warn', L('نصوصك محفوظة على هذا الجهاز. سجّل الدخول بحسابك لتتزامن مع أجهزتك الأخرى.', 'Your scripts are saved on this device. Sign in to sync them with your other devices.')];
   if (!cloud.col) return [L('محفوظ على هذا الجهاز', 'Saved on this device'), '', L('نصوصك محفوظة في هذا المتصفح. المزامنة بين الأجهزة تعمل عند فتح التطبيق وأنت مسجّل الدخول في حسابك على Claude.', 'Your scripts are saved in this browser. Syncing between devices works when you open the app signed in to your Claude account.')];
   if (!navigator.onLine || cloud.state === 'offline') return [L('غير متصل', 'Offline'), 'warn', L('لا يوجد اتصال بالإنترنت. استمر في الكتابة: كل تعديل يُحفظ على هذا الجهاز فوراً، ويُرفع إلى حسابك تلقائياً عند عودة الاتصال.', 'No internet connection. Keep writing: every edit is saved on this device right away and uploads to your account when you are back online.') + (p ? ` (${L('بانتظار المزامنة', 'waiting to sync')}: ${N(p)})` : '')];
   if (cloud.state === 'sync' || !cloud.ready) return [L('جارٍ المزامنة…', 'Syncing…'), 'busy', L('يُرسل آخر تعديلاتك إلى حسابك.', 'Sending your latest edits to your account.')];
   if (cloud.state === 'denied') return [L('على هذا الجهاز فقط', 'This device only'), 'warn', BUILD === 'pwa' ? L('رفضت قاعدة البيانات الحفظ. تأكد من لصق قواعد الأمان ونشرها في Firestore (الخطوة ٤ في «إعداد المزامنة»).', 'The database refused to save. Make sure the security rules are pasted and published in Firestore (step 4 of Sync setup).') : L('لم يُسمح لهذه الصفحة بحفظ البيانات في حسابك، لذلك تبقى النصوص على هذا الجهاز. يمكنك السماح من قائمة الأذونات في الصفحة.', 'This page is not allowed to save to your account, so scripts stay on this device. You can allow it from the page permissions menu.')];
   if (cloud.state === 'err') return [L('ستُعاد المحاولة', 'Will retry'), 'warn', L('تعذّرت المزامنة مؤقتاً. التعديلات محفوظة على هذا الجهاز وستُعاد المحاولة تلقائياً.', 'Sync failed for now. Your edits are saved on this device and it will retry automatically.') + (p ? ` (${L('بانتظار الرفع', 'waiting')}: ${N(p)})` : '')];
-  return [p ? L('جارٍ المزامنة…', 'Syncing…') : L('متزامن مع حسابك', 'Synced'), p ? 'busy' : '', L('نصوصك محفوظة على هذا الجهاز وفي حسابك. سجّل الدخول بالحساب نفسه على أي جهاز وستجدها، والتعديلات تصل إلى الأجهزة المفتوحة خلال ثوانٍ.', 'Your scripts are saved on this device and in your account. Use the same account on any device to find them; edits reach your open devices within seconds.')];
+  return [p ? L('جارٍ المزامنة…', 'Syncing…') : L('متزامن مع حسابك', 'Synced'), p ? 'busy' : '', L('نصوصك محفوظة على هذا الجهاز وفي حسابك. سجّل الدخول بالحساب نفسه على أي جهاز وستجدها، والتعديلات تصل إلى الأجهزة المفتوحة خلال ثوانٍ.', 'Your scripts are saved on this device and in your account. Use the same account on any device to find them; edits reach your open devices within seconds.') + (BUILD === 'pwa' && cloud.key ? ' 🔒 ' + L('النصوص وعناوينها مشفّرة قبل رفعها، ولا يقرؤها أحد غيرك.', 'Scripts and titles are encrypted before upload; no one else can read them.') : '')];
 }
 function refreshStatus() {
   const el = $('#status'); if (!el) return;
@@ -1990,7 +2152,9 @@ $('#status').addEventListener('click', e => {
       if (ev.target.closest('[data-offline]')) { closePop(); makeOfflineCopy(); }
       if (ev.target.closest('[data-fbsetup]')) { closePop(); openFbSetup(); }
       if (ev.target.closest('[data-signin]')) { closePop(); openSignIn(); }
-      if (ev.target.closest('[data-signout]')) { closePop(); fb.F.signOut(fb.auth).then(() => toast(L('سُجّل الخروج. نصوصك باقية على هذا الجهاز.', 'Signed out. Your scripts stay on this device.'))); }
+      if (ev.target.closest('[data-pp-open]')) { closePop(); openPassphrase(cloud.lockMode === 'create' ? 'create' : 'unlock'); }
+      if (ev.target.closest('[data-pp-change]')) { closePop(); openPassphrase('change'); }
+      if (ev.target.closest('[data-signout]')) { closePop(); if (fb.user) dropSyncKey(fb.user.uid); fb.F.signOut(fb.auth).then(() => toast(L('سُجّل الخروج. نصوصك باقية على هذا الجهاز.', 'Signed out. Your scripts stay on this device.'))); }
       if (ev.target.closest('[data-install]')) { closePop(); installApp(); }
     });
 });
@@ -2000,7 +2164,10 @@ function pwaMenu() {
   let h = '<div class="menu-sep"></div>';
   if (cloud.state === 'setup') h += `<button class="menu-item" data-fbsetup="1"><b>${L('فعّل المزامنة', 'Turn on sync')}</b><small>${L('مرة واحدة: مشروع Firebase مجاني باسمك.', 'Once: a free Firebase project in your name.')}</small></button>`;
   else if (!fb.user) h += `<button class="menu-item" data-signin="1"><b>${L('سجّل الدخول', 'Sign in')}</b><small>${L('بالبريد الإلكتروني، أو أنشئ حساباً أول مرة.', 'With your email, or create an account the first time.')}</small></button>`;
-  else h += `<p>${L('الحساب', 'Account')}: <b dir="ltr">${esc(fb.user.email || '')}</b></p><button class="menu-item" data-signout="1"><b>${L('تسجيل الخروج', 'Sign out')}</b><small>${L('تبقى النصوص على هذا الجهاز وتتوقف المزامنة.', 'Scripts stay on this device and syncing stops.')}</small></button>`;
+  else h += `<p>${L('الحساب', 'Account')}: <b dir="ltr">${esc(fb.user.email || '')}</b></p>` +
+    (cloud.state === 'locked' ? `<button class="menu-item" data-pp-open="1"><b>🔒 ${cloud.lockMode === 'create' ? L('اختر عبارة مرور المزامنة', 'Choose a sync passphrase') : L('أدخل عبارة مرور المزامنة', 'Enter sync passphrase')}</b><small>${L('لتشفير نصوصك وفتحها على هذا الجهاز.', 'To encrypt your scripts and open them on this device.')}</small></button>` : '') +
+    (cloud.key ? `<button class="menu-item" data-pp-change="1"><b>${L('تغيير عبارة مرور المزامنة', 'Change sync passphrase')}</b><small>${L('أجهزتك المفتوحة تبقى متزامنة.', 'Your signed-in devices stay in sync.')}</small></button>` : '') +
+    `<button class="menu-item" data-signout="1"><b>${L('تسجيل الخروج', 'Sign out')}</b><small>${L('تبقى النصوص على هذا الجهاز وتتوقف المزامنة.', 'Scripts stay on this device and syncing stops.')}</small></button>`;
   if (cloud.state !== 'setup') h += `<button class="menu-item" data-fbsetup="1"><b>${L('إعدادات Firebase', 'Firebase settings')}</b><small>${L('عرض القواعد أو تغيير المشروع.', 'See the rules or change the project.')}</small></button>`;
   if (IN_DESKTOP) {}
   else if (installEvt) h += `<button class="menu-item" data-install="1"><b>${L('ثبّت مداد على هذا الجهاز', 'Install Midad on this device')}</b><small>${L('يفتح كتطبيق مستقل ويعمل دون إنترنت.', 'Opens as its own app and works offline.')}</small></button>`;
@@ -2745,13 +2912,13 @@ function showWelcome(force) {
       <p style="margin:0;font-size:calc(14px * var(--ui));color:var(--muted)">— ${sign}</p></section>`;
   sc.innerHTML = `<div class="dlg" role="dialog" aria-modal="true" aria-label="مرحباً بك في مداد / Welcome to Midad" style="width:min(calc(600px * var(--ui)), 100%);max-height:calc(100vh - 32px);overflow-y:auto;gap:calc(16px * var(--ui))">
     ${block('rtl', 'ar', 'مرحباً بك في مداد', [
-      'مداد مجاني بالكامل وبلا إعلانات، ولا يتتبعك ولا يبيع بياناتك أبداً. وإن سجّلت الدخول للمزامنة، تُحفظ نصوصك فقط لتصل إلى أجهزتك الأخرى.',
+      'مداد مجاني بالكامل وبلا إعلانات، ولا يتتبعك ولا يبيع بياناتك أبداً. وإن سجّلت الدخول للمزامنة، تُشفَّر نصوصك على جهازك قبل رفعها، فلا يقرؤها أحد غيرك، ولا حتى أنا.',
       'صُنع مداد لدعم كتّاب السيناريو العرب والقصص العربية. وكل ما أطلبه أن تذكرني في مشروعك بالطريقة التي تختارها.',
       'شكراً لاستخدامك مداد، ولا تتردد في أن تُبدع!'
     ], WELCOME_SIGN_AR)}
     <hr style="border:0;border-top:1px solid var(--line);margin:0">
     ${block('ltr', 'en', 'Welcome to Midad', [
-      'Midad is completely free, with no ads. It doesn’t track you and never sells your data. If you sign in to sync, your scripts are stored only so they can reach your other devices.',
+      'Midad is completely free, with no ads. It doesn’t track you and never sells your data. If you sign in to sync, your scripts are encrypted on your device before they upload, so no one else can read them, not even me.',
       'It was made to support Arabic screenwriters and Arabic stories. All I ask is that you credit me in your project, however you choose.',
       'Thanks for using Midad, and don’t be afraid to be creative!'
     ], WELCOME_SIGN)}

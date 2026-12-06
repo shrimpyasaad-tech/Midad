@@ -1,6 +1,6 @@
 [package]
 name = "midad"
-version = "1.0.3"
+version = "1.0.4"
 description = "Midad: Arabic screenwriting"
 edition = "2021"
 

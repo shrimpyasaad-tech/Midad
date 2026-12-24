@@ -350,7 +350,7 @@ html { overflow: hidden; }
   #app { grid-template-rows: auto 1fr; }
   .top { flex-wrap: nowrap; gap: 4px; padding-block: 6px; }
   .brand { font-size: 0; gap: 0; }
-  .top > .seg-toggle, .top > .stat, #btnPrompter, #btnMeta, #btnExport, #btnInstall, #btnLang, #btnTheme, #btnSettings { display: none !important; }
+  .top > .seg-toggle, .top > .stat, #btnSave, #btnPrompter, #btnMeta, #btnExport, #btnInstall, #btnLang, #btnTheme, #btnSettings { display: none !important; }
   .status .st-text { display: none; }
   .status { padding: 10px 8px; }
   .only-phone { display: inline-grid; place-items: center; }
@@ -391,6 +391,7 @@ html { overflow: hidden; }
     </div>
     <span class="stat" id="stat"></span>
     <button class="status" id="status" aria-label="حالة الحفظ والمزامنة"><i></i><span class="st-text">محفوظ على هذا الجهاز</span></button>
+    <button class="tbtn" id="btnSave">حفظ</button>
     <button class="tbtn" id="btnPrompter">▶ الملقّن</button>
     <button class="tbtn hide-narrow" id="btnMeta">بيانات النص</button>
     <button class="tbtn" id="btnExport">تصدير</button>
@@ -1084,6 +1085,27 @@ function syncInfo() {
   if (cloud.state === 'denied') return [L('على هذا الجهاز فقط', 'This device only'), 'warn', BUILD === 'pwa' ? L('رفضت قاعدة البيانات الحفظ. تأكد من لصق قواعد الأمان ونشرها في Firestore (الخطوة ٤ في «إعداد المزامنة»).', 'The database refused to save. Make sure the security rules are pasted and published in Firestore (step 4 of Sync setup).') : L('لم يُسمح لهذه الصفحة بحفظ البيانات في حسابك، لذلك تبقى النصوص على هذا الجهاز. يمكنك السماح من قائمة الأذونات في الصفحة.', 'This page is not allowed to save to your account, so scripts stay on this device. You can allow it from the page permissions menu.')];
   if (cloud.state === 'err') return [L('ستُعاد المحاولة', 'Will retry'), 'warn', L('تعذّرت المزامنة مؤقتاً. التعديلات محفوظة على هذا الجهاز وستُعاد المحاولة تلقائياً.', 'Sync failed for now. Your edits are saved on this device and it will retry automatically.') + (p ? ` (${L('بانتظار الرفع', 'waiting')}: ${N(p)})` : '')];
   return [p ? L('جارٍ المزامنة…', 'Syncing…') : L('متزامن مع حسابك', 'Synced'), p ? 'busy' : '', L('نصوصك محفوظة على هذا الجهاز وفي حسابك. سجّل الدخول بالحساب نفسه على أي جهاز وستجدها، والتعديلات تصل إلى الأجهزة المفتوحة خلال ثوانٍ.', 'Your scripts are saved on this device and in your account. Use the same account on any device to find them; edits reach your open devices within seconds.') + (BUILD === 'pwa' && cloud.key ? ' 🔒 ' + L('النصوص وعناوينها مشفّرة قبل رفعها، ولا يقرؤها أحد غيرك.', 'Scripts and titles are encrypted before upload; no one else can read them.') : '')];
+}
+// manual save: write everything to this device right away and, when signed in, sync now
+let saving = false;
+async function saveNow() {
+  if (saving) return; saving = true;
+  const b = $('#btnSave'); if (b) b.disabled = true;
+  try {
+    saveLocal.flush();
+    let synced = false;
+    if (cloud.col) {
+      for (let k = 0; k < 40 && cloud.flushing; k++) await new Promise(r => setTimeout(r, 250));
+      clearTimeout(cloud.timer);
+      if (cloud.dirty.size) await flushCloud();
+      synced = cloud.ready && !cloud.dirty.size;
+    }
+    toast(!localOk ? L('تعذّر الحفظ على هذا الجهاز. صدّر نسخة احتياطية الآن.', 'Could not save on this device. Export a backup now.', 'No se pudo guardar en este dispositivo. Exporta un respaldo ahora.')
+      : synced ? L('حُفظ، وزُومن مع حسابك', 'Saved and synced', 'Guardado y sincronizado')
+      : cloud.col ? L('حُفظ على هذا الجهاز، وستتم المزامنة عند الاتصال', 'Saved on this device. It will sync when you’re online.', 'Guardado en este dispositivo. Se sincronizará cuando haya conexión.')
+      : L('حُفظ على هذا الجهاز', 'Saved on this device', 'Guardado en este dispositivo'));
+  } catch (e) { toast(L('تعذّر الحفظ', 'Could not save', 'No se pudo guardar')); }
+  finally { saving = false; if (b) b.disabled = false; refreshStatus(); }
 }
 function refreshStatus() {
   const el = $('#status'); if (!el) return;
@@ -2306,6 +2328,7 @@ $('#btnInstall').addEventListener('click', e => {
 });
 
 let dl = null;
+$('#btnSave').addEventListener('click', () => saveNow());
 $('#btnExport').addEventListener('click', e => {
   if (popEl && popAnchor === e.currentTarget) return closePop();
   const s = cur(), film = s.mode === 'film';
@@ -2428,6 +2451,7 @@ function applyLang() {
   $('.seg-toggle').setAttribute('aria-label', L('صيغة النص', 'Script format'));
   set('#btnPrompter', '▶ ' + L('الملقّن', 'Prompter'));
   set('#btnMeta', L('بيانات النص', 'Title page')); set('#btnExport', L('تصدير', 'Export'));
+  set('#btnSave', L('حفظ', 'Save', 'Guardar')); $('#btnSave').title = L('احفظ الآن (Ctrl+S أو ⌘+S). لحفظ نسخة كملف: Ctrl+Shift+S', 'Save now (Ctrl+S or ⌘+S). To save a copy as a file: Ctrl+Shift+S', 'Guardar ahora (Ctrl+S o ⌘+S). Para guardar una copia como archivo: Ctrl+Shift+S');
   set('#btnInstall', '⤓ ' + L('تثبيت', 'Install'));
   set('#tabLib', L('النصوص', 'Scripts'));
   const lb = $('#btnLang'); lb.textContent = settings.lang === 'en' ? 'ع' : 'EN'; lb.title = settings.lang === 'en' ? 'العربية' : 'English'; lb.setAttribute('aria-label', lb.title);
@@ -2454,7 +2478,7 @@ $('#btnMore').addEventListener('click', e => {
     (stat ? `<h4>${esc(stat)}</h4>` : '') +
     item('modeFilm', $('#modeFilm').textContent, '', s.mode === 'film') + item('modeShow', $('#modeShow').textContent, '', s.mode === 'show') +
     '<div class="menu-sep"></div>' +
-    item('btnPrompter', $('#btnPrompter').textContent) + item('btnMeta', $('#btnMeta').textContent) + item('btnExport', $('#btnExport').textContent) +
+    item('btnSave', $('#btnSave').textContent) + item('btnPrompter', $('#btnPrompter').textContent) + item('btnMeta', $('#btnMeta').textContent) + item('btnExport', $('#btnExport').textContent) +
     ($('#btnInstall').hidden ? '' : item('btnInstall', $('#btnInstall').textContent)) +
     '<div class="menu-sep"></div>' +
     item('btnLang', $('#btnLang').title || $('#btnLang').textContent) + item('btnTheme', L('المظهر: فاتح أو داكن', 'Appearance: light or dark', 'Apariencia: clara u oscura')) + item('btnSettings', L('الإعدادات', 'Settings', 'Ajustes')),
@@ -3085,7 +3109,7 @@ document.addEventListener('keydown', e => {
   const mod = e.ctrlKey || e.metaKey;
   if (mod && !e.altKey && e.code === 'KeyZ') { if (e.target.closest && e.target.closest('input:not(.dur),textarea')) return; e.preventDefault(); e.shiftKey ? redo() : undo(); }
   else if (mod && e.code === 'KeyY') { e.preventDefault(); redo(); }
-  else if (mod && e.code === 'KeyS') { e.preventDefault(); toast(cloud.col ? L('الحفظ تلقائي، والمزامنة مع حسابك تلقائية أيضاً', 'Saving and syncing are automatic') : L('الحفظ تلقائي، وكل تعديل محفوظ', 'Saving is automatic')); }
+  else if (mod && e.code === 'KeyS') { e.preventDefault(); if (e.shiftKey) doExport('midad'); else saveNow(); }
   else if (e.key === 'Escape') { if (fnd.open) closeFind(true); closePop(); acClose(); }
 });
 const onResize = debounce(() => { if (cur().mode === 'film') { layoutPaper(); drawMarks(lastPg); } }, 120);

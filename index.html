@@ -123,6 +123,7 @@ button { cursor: pointer; }
 .lib-item { padding: calc(9px * var(--ui)) calc(10px * var(--ui)); border-radius: calc(8px * var(--ui)); cursor: pointer; border: calc(1px * var(--ui)) solid transparent; display: grid; grid-template-columns: minmax(0, 1fr); gap: calc(3px * var(--ui)); }
 .lib-item > * { min-width: 0; }
 .lib-item:hover { background: var(--soft); }
+.lib-rename { font: inherit; font-weight: 600; width: 100%; min-width: 0; padding: calc(3px * var(--ui)) calc(6px * var(--ui)); border: calc(1px * var(--ui)) solid var(--accent); border-radius: calc(6px * var(--ui)); background: var(--paper); color: var(--ink); outline: none; }
 .lib-item.cur { background: var(--paper); border-color: var(--line); }
 .lib-title { font-weight: 600; font-size: calc(14px * var(--ui)); display: flex; gap: calc(8px * var(--ui)); align-items: center; }
 .lib-title span:first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -2156,17 +2157,42 @@ function startRename(old, box) {
 /* ---------- library ---------- */
 let confirmDel = null;
 function renderLib() {
+  if (document.activeElement && document.activeElement.classList.contains('lib-rename')) return;
   const body = $('#sideBody');
   const list = store.scripts.slice().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   const loc = settings.lang === 'en' ? (settings.num === 'ar' ? 'en-GB-u-nu-arab' : 'en-GB') : (settings.num === 'ar' ? 'ar-SA-u-ca-gregory-nu-arab' : 'ar-SA-u-ca-gregory-nu-latn');
   const fmtDate = t => { try { return new Date(t).toLocaleDateString(loc, { day: 'numeric', month: 'short' }); } catch (e) { return ''; } };
   body.innerHTML = `<div class="lib-actions"><button class="tbtn" data-new="film">${L('+ سيناريو', '+ Screenplay')}</button><button class="tbtn" data-new="show">${L('+ برنامج', '+ Show')}</button><button class="tbtn" data-import="1">${L('استيراد ملف', 'Import file')}</button></div>` +
     list.map(s => `<div class="lib-item ${s.id === store.curId ? 'cur' : ''}" data-open="${s.id}">
-      <div class="lib-title"><span dir="rtl">${esc(s.title || L('بلا عنوان', 'Untitled'))}</span><span class="badge ${s.mode === 'show' ? 'show' : ''}">${s.mode === 'show' ? L('برنامج', 'Show') : L('سيناريو', 'Screenplay')}</span></div>
+      <div class="lib-title"><span dir="auto" class="lib-name" title="${L('انقر مرتين لتغيير الاسم', 'Double-click to rename', 'Doble clic para cambiar el nombre')}">${esc(s.title || L('بلا عنوان', 'Untitled'))}</span><span class="badge ${s.mode === 'show' ? 'show' : ''}">${s.mode === 'show' ? L('برنامج', 'Show') : L('سيناريو', 'Screenplay')}</span></div>
       <div class="lib-meta">${confirmDel === s.id ? `<span class="confirm">${L('حذف نهائي من كل أجهزتك؟', 'Delete from all your devices?')} <button class="yes" data-del-yes="${s.id}">${L('نعم، احذف', 'Yes, delete')}</button><button data-del-no="1">${L('لا', 'No')}</button></span>` :
       `<span>${fmtDate(s.updatedAt)}${cloud.col && unsynced(s) ? ' · ' + L('لم يُزامَن بعد', 'not synced yet') : ''}</span><span class="acts"><button data-dup="${s.id}">${L('نسخة', 'Duplicate')}</button><button data-del="${s.id}">${L('حذف', 'Delete')}</button></span>`}</div></div>`).join('');
 }
+// double-click a script's name in the list to rename it
+let libLast = { id: null, t: 0 };
+function startRename(id) {
+  const span = document.querySelector(`.lib-item[data-open="${id}"] .lib-name`); if (!span) return;
+  const s = store.scripts.find(x => x.id === id); if (!s) return;
+  const inp = document.createElement('input'); inp.className = 'lib-rename'; inp.value = s.title || ''; inp.dir = 'auto';
+  inp.setAttribute('aria-label', L('اسم النص', 'Script name', 'Nombre del guion')); inp.placeholder = L('بلا عنوان', 'Untitled', 'Sin título');
+  span.replaceWith(inp); inp.focus(); inp.select();
+  let done = false;
+  const finish = save => {
+    if (done) return; done = true;
+    if (save) {
+      let v = inp.value.trim(); if (typeof fixAllah === 'function' && settings.allah !== false) v = fixAllah(v, true);
+      if (v !== (s.title || '')) {
+        if (store.curId !== id) loadScript(id);
+        cur().title = v; touch(); $('#titleIn').value = v;
+      }
+    }
+    inp.blur(); renderLib();
+  };
+  inp.addEventListener('keydown', ev => { ev.stopPropagation(); if (ev.key === 'Enter') { ev.preventDefault(); finish(true); } else if (ev.key === 'Escape') { ev.preventDefault(); finish(false); } });
+  inp.addEventListener('blur', () => finish(true));
+}
 function libClick(e) {
+  if (e.target.closest('.lib-rename')) return;
   const b = e.target.closest('button');
   if (b) {
     if (b.dataset.new) { const s = newScript(b.dataset.new); store.scripts.push(s); loadScript(s.id); touch(); closeSide(); focusAt(0, 0, 'x'); return; }
@@ -2185,7 +2211,17 @@ function libClick(e) {
     }
     return;
   }
-  const it = e.target.closest('[data-open]'); if (it) { loadScript(it.dataset.open); closeSide(); }
+  const it = e.target.closest('[data-open]');
+  if (it) {
+    const id = it.dataset.open, now = Date.now(), onName = !!e.target.closest('.lib-name');
+    if (onName && libLast.id === id && now - libLast.t < 500) { libLast = { id: null, t: 0 }; startRename(id); return; }
+    libLast = { id, t: now };
+    if (id !== store.curId) loadScript(id);
+    if (!onName) { closeSide(); return; }
+    if (e.detail > 1) return;
+    // on a single click, wait a moment in case a second click is coming before closing the drawer on small screens
+    setTimeout(() => { if (libLast.id === id && !document.querySelector('.lib-rename')) closeSide(); }, 520);
+  }
 }
 function loadScript(id, keepTab) {
   const sc = store.scripts.find(x => x.id === id); if (sc && fixAllahScript(sc)) { sc.updatedAt = Math.max(Date.now(), (sc.updatedAt || 0) + 1); markDirty(sc.id); }

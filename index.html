@@ -123,6 +123,9 @@ button { cursor: pointer; }
 .lib-item { padding: calc(9px * var(--ui)) calc(10px * var(--ui)); border-radius: calc(8px * var(--ui)); cursor: pointer; border: calc(1px * var(--ui)) solid transparent; display: grid; grid-template-columns: minmax(0, 1fr); gap: calc(3px * var(--ui)); }
 .lib-item > * { min-width: 0; }
 .lib-item:hover { background: var(--soft); }
+.upd { position: fixed; z-index: 70; inset-inline-end: 16px; bottom: calc(16px + env(safe-area-inset-bottom, 0px)); max-width: min(380px, calc(100vw - 32px)); background: var(--paper); color: var(--ink); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow); padding: 14px 16px; font-size: calc(14px * var(--ui)); }
+.upd b { display: block; margin-bottom: 4px; }
+.upd .row-btns { display: flex; gap: 8px; justify-content: flex-end; margin-top: 10px; }
 .lib-rename { font: inherit; font-weight: 600; width: 100%; min-width: 0; padding: calc(3px * var(--ui)) calc(6px * var(--ui)); border: calc(1px * var(--ui)) solid var(--accent); border-radius: calc(6px * var(--ui)); background: var(--paper); color: var(--ink); outline: none; }
 .lib-item.cur { background: var(--paper); border-color: var(--line); }
 .lib-title { font-weight: 600; font-size: calc(14px * var(--ui)); display: flex; gap: calc(8px * var(--ui)); align-items: center; }
@@ -2314,6 +2317,34 @@ function pwaMenu() {
   return h;
 }
 let installEvt = null;
+/* ---------- desktop updates: check GitHub for a newer signed version and install it in place ---------- */
+async function checkForUpdate(manual) {
+  const T = window.__TAURI__ && window.__TAURI__.core; if (!T) return;
+  try {
+    const v = await T.invoke('update_check');
+    if (v) showUpdateBar(v);
+    else if (manual) toast(L('لديك أحدث نسخة', 'You have the latest version', 'Tienes la versión más reciente'));
+  } catch (e) { if (manual) toast(L('تعذّر البحث عن تحديث. تأكد من اتصالك بالإنترنت.', 'Could not check for updates. Check your internet connection.', 'No se pudo buscar actualizaciones. Revisa tu conexión a internet.')); }
+}
+function showUpdateBar(v) {
+  if (document.querySelector('.upd')) return;
+  const bar = document.createElement('div'); bar.className = 'upd'; bar.dir = uiDir(); bar.setAttribute('role', 'status');
+  bar.innerHTML = `<b>${L('نسخة جديدة جاهزة', 'A new version is ready', 'Hay una nueva versión')} (${esc(v)})</b>${L('نصوصك محفوظة ولن تتأثر. يُعاد تشغيل التطبيق بعد التحديث.', 'Your scripts are saved and won’t be affected. The app restarts after updating.', 'Tus guiones están guardados y no se verán afectados. La app se reinicia después de actualizar.')}
+    <div class="row-btns"><button class="tbtn" data-later="1">${L('لاحقاً', 'Later', 'Más tarde')}</button><button class="tbtn primary" data-now="1">${L('حدّث وأعد التشغيل', 'Update and restart', 'Actualizar y reiniciar')}</button></div>`;
+  document.body.appendChild(bar);
+  bar.addEventListener('click', async e => {
+    if (e.target.closest('[data-later]')) return bar.remove();
+    const b = e.target.closest('[data-now]'); if (!b) return;
+    b.disabled = true; b.textContent = L('جارٍ التنزيل…', 'Downloading…', 'Descargando…');
+    try { saveLocal.flush(); } catch (er) {}
+    try { await window.__TAURI__.core.invoke('update_install'); }
+    catch (er) { b.disabled = false; b.textContent = L('حدّث وأعد التشغيل', 'Update and restart', 'Actualizar y reiniciar'); toast(L('تعذّر التحديث. حاول لاحقاً.', 'The update didn’t go through. Try again later.', 'No se pudo actualizar. Inténtalo más tarde.')); }
+  });
+}
+document.addEventListener('click', e => {
+  if (!e.target.closest('[data-upd]')) return;
+  checkForUpdate(true);
+});
 const IN_DESKTOP = !!(window.__TAURI_INTERNALS__ || window.__TAURI__) || /^tauri/.test(location.protocol) || location.hostname === 'tauri.localhost';
 const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const isStandalone = (window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true;
@@ -2415,6 +2446,7 @@ $('#btnSettings').addEventListener('click', e => {
     <div class="set-row"><span>${L('سرعة القراءة للبرامج (كلمة/د)', 'Show reading speed (wpm)')}</span><input type="number" id="sWpm" min="60" max="250" step="5"></div>
     <div class="set-row"><label for="sMarks">${L('عرض الصفحات منفصلة', 'Show separate pages')}</label><input type="checkbox" id="sMarks"></div>
     <div class="set-row"><label for="sAllah">${L('كتابة لفظ الجلالة بالتشكيل', 'Write الله with its diacritics')} (${ALLAH})</label><input type="checkbox" id="sAllah"></div>
+    ${IN_DESKTOP ? `<div class="set-row"><span>${L('التحديثات', 'Updates', 'Actualizaciones')}<small id="appVer" style="display:block;color:var(--muted)"></small></span><button type="button" class="tbtn" data-upd="1">${L('ابحث عن تحديث', 'Check for updates', 'Buscar actualizaciones')}</button></div>` : ''}
     <div class="set-row"><span>${L('خط النص', 'Script font', 'Letra del guion')}</span><select id="sFont"><option value="courier">${L('Courier (الافتراضي)', 'Courier (default)', 'Courier (predeterminada)')}</option><option value="naskh">${L('نسخ (الخط السابق)', 'Naskh (previous font)', 'Naskh (letra anterior)')}</option></select></div>
     <div class="set-row"><span>${L('عند انتقال الحوار لصفحة جديدة', 'Speech continuing on next page')}</span><select id="sCont"><option value="ar">(المزيد) / (تابع)</option><option value="cont">(more) / (cont.)</option><option value="contd">(MORE) / (CONT'D)</option></select></div>
     <button class="menu-item" data-about="1"><b>${L('عن مداد', 'About Midad')}</b><small>${L('رسالة الترحيب: مداد مجاني وبلا إعلانات', 'The welcome note: Midad is free, with no ads')}</small></button>
@@ -2572,6 +2604,8 @@ async function desktopOpenFiles() {
   try { const files = await T.core.invoke('opened_files'); (files || []).forEach(f => importText(f.name, f.content)); } catch (e) {}
 }
 if (window.__TAURI__ && window.__TAURI__.core) {
+  setTimeout(() => checkForUpdate(false), 6000);
+  document.addEventListener('click', () => setTimeout(() => { const el = document.getElementById('appVer'); if (el && !el.textContent && window.__TAURI__.app) window.__TAURI__.app.getVersion().then(v => { el.textContent = L('النسخة الحالية', 'Current version', 'Versión actual') + ' ' + v; }).catch(() => {}); }, 50));
   setTimeout(desktopOpenFiles, 300);
   try { window.__TAURI__.event.listen('midad-open', () => desktopOpenFiles()); } catch (e) {}
 }

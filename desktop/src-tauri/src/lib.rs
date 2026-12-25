@@ -1,5 +1,6 @@
 use std::{path::PathBuf, sync::Mutex};
 use tauri::{Emitter, Manager};
+use tauri_plugin_updater::UpdaterExt;
 
 /// Script files waiting to be opened by the page (double-click, Open With, or a second launch).
 #[derive(Default)]
@@ -74,6 +75,25 @@ fn save_file(app: tauri::AppHandle, name: String, data: String) -> Result<String
     Ok(path.to_string_lossy().into_owned())
 }
 
+/// Ask GitHub whether a newer signed version exists. Returns its version number, or nothing.
+#[tauri::command]
+async fn update_check(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let updater = app.updater().map_err(|e| e.to_string())?;
+    let update = updater.check().await.map_err(|e| e.to_string())?;
+    Ok(update.map(|u| u.version.clone()))
+}
+
+/// Download the newer version, check its signature, install it and restart.
+#[tauri::command]
+async fn update_install(app: tauri::AppHandle) -> Result<(), String> {
+    let updater = app.updater().map_err(|e| e.to_string())?;
+    if let Some(update) = updater.check().await.map_err(|e| e.to_string())? {
+        update.download_and_install(|_chunk, _total| {}, || {}).await.map_err(|e| e.to_string())?;
+        app.restart();
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[allow(unused_mut)]
@@ -88,6 +108,7 @@ pub fn run() {
     }
 
     builder
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Pending::default())
         .setup(|app| {
             // Windows and Linux pass the opened file as a launch argument.
@@ -95,7 +116,7 @@ pub fn run() {
             app.state::<Pending>().0.lock().unwrap().extend(files);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![save_file, opened_files])
+        .invoke_handler(tauri::generate_handler![save_file, opened_files, update_check, update_install])
         .build(tauri::generate_context!())
         .expect("error while running Midad")
         .run(|_app, _event| {

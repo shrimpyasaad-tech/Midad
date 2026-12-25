@@ -53,6 +53,17 @@ jobs:
         with:
           workspaces: desktop/src-tauri -> target
 
+      # Updates are signed. Without the signing key in the repository's secrets, build without update files.
+      - name: Turn off update files if the signing key is missing
+        shell: bash
+        env:
+          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "No signing key in the repository secrets: building without update files."
+            node -e "const f='desktop/src-tauri/tauri.conf.json',fs=require('fs');const j=JSON.parse(fs.readFileSync(f,'utf8'));j.bundle.createUpdaterArtifacts=false;fs.writeFileSync(f,JSON.stringify(j,null,2))"
+          fi
+
       - name: Generate app icons
         working-directory: desktop
         run: npx --yes @tauri-apps/cli@2 icon app-icon.png
@@ -61,7 +72,11 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
+          includeUpdaterJson: true
+          updaterJsonPreferNsis: true
           projectPath: desktop
           tauriScript: npx --yes @tauri-apps/cli@2
           args: ${{ matrix.args }}

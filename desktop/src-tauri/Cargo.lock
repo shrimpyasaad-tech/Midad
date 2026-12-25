@@ -1917,7 +1917,7 @@ dependencies = [
 
 [[package]]
 name = "midad"
-version = "1.0.12"
+version = "1.0.13"
 dependencies = [
  "serde",
  "serde_json",

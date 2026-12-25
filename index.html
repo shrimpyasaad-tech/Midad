@@ -126,6 +126,7 @@ button { cursor: pointer; }
 .upd { position: fixed; z-index: 70; inset-inline-end: 16px; bottom: calc(16px + env(safe-area-inset-bottom, 0px)); max-width: min(380px, calc(100vw - 32px)); background: var(--paper); color: var(--ink); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow); padding: 14px 16px; font-size: calc(14px * var(--ui)); }
 .upd b { display: block; margin-bottom: 4px; }
 .upd .row-btns { display: flex; gap: 8px; justify-content: flex-end; margin-top: 10px; }
+.paper.spanning { outline: none; caret-color: transparent; }
 .lib-rename { font: inherit; font-weight: 600; width: 100%; min-width: 0; padding: calc(3px * var(--ui)) calc(6px * var(--ui)); border: calc(1px * var(--ui)) solid var(--accent); border-radius: calc(6px * var(--ui)); background: var(--paper); color: var(--ink); outline: none; }
 .lib-item.cur { background: var(--paper); border-color: var(--line); }
 .lib-title { font-weight: 600; font-size: calc(14px * var(--ui)); display: flex; gap: calc(8px * var(--ui)); align-items: center; }
@@ -1720,6 +1721,7 @@ function selectAllScript() {
   const r = document.createRange(); r.setStart(f[0], 0); r.setEnd(f[f.length - 1], f[f.length - 1].childNodes.length);
   if (!paper.contains(document.activeElement)) f[0].focus({ preventScroll: true });
   const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r);
+  if (typeof setSpan === 'function' && fieldOf(sel.focusNode) !== f[f.length - 1]) setSpan(f[0], 0, f[f.length - 1], f[f.length - 1].childNodes.length);
 }
 function selText(segs) {
   const s = cur();
@@ -1730,6 +1732,7 @@ function selText(segs) {
   return segs.map(g => (s.els[g.i][g.f] || '').slice(g.s, g.e)).filter(t => t.trim()).join('\n\n');
 }
 function deleteSel(segs) {
+  if (typeof spanOff === 'function') spanOff();   // typing goes back to each line's own box
   const s = cur(), first = segs[0], last = segs[segs.length - 1];
   if (s.mode === 'film') {
     structural(() => {
@@ -3070,7 +3073,31 @@ function markFindList() { fnd.el.querySelectorAll('.fb-item').forEach(n => n.cla
    Every line is its own editable box, and browsers keep a mouse or Shift+arrow selection inside the box where it
    started. These handlers carry it across lines: drag, Shift+click, Shift+↑/↓, and Shift+Ctrl/⌘+Home/End. */
 const xs = { on: false, crossed: false, anchor: null, x: 0, y: 0, raf: 0, scroll: 0 };
-const fieldOf = n => { const el = n && (n.nodeType === 1 ? n : n.parentElement); const f = el && el.closest('[contenteditable]'); return f && f.isContentEditable && paper.contains(f) && !f.closest('.pgsp') ? f : null; };
+const fieldOf = n => { const el = n && (n.nodeType === 1 ? n : n.parentElement); const f = el && el.closest('[contenteditable]'); return f && f !== paper && f.isContentEditable && paper.contains(f) && !f.closest('.pgsp') ? f : null; };
+/* Safari (and the Mac app, which uses Safari's engine) won't let any selection, even one set by script, cross from one
+   editable line to another. While a selection spans lines, the whole page becomes one editable area so it can;
+   as soon as the selection is back inside one line, each line is its own editable box again. */
+let spanMode = false;
+function spanOn() { if (spanMode) return; spanMode = true; paper.contentEditable = 'true'; paper.classList.add('spanning'); }
+function spanOff() {
+  if (!spanMode) return; spanMode = false;
+  const s = getSelection(), keep = s.rangeCount ? [s.anchorNode, s.anchorOffset, s.focusNode, s.focusOffset] : null;
+  paper.removeAttribute('contenteditable'); paper.classList.remove('spanning');
+  const f = keep && fieldOf(keep[2]);
+  if (f) { f.focus({ preventScroll: true }); try { s.setBaseAndExtent(keep[0], keep[1], keep[2], keep[3]); } catch (e) {} }
+}
+function setSpan(aNode, aOff, fNode, fOff) {
+  const s = getSelection();
+  try { s.setBaseAndExtent(aNode, aOff, fNode, fOff); } catch (e) { return; }
+  if (s.focusNode !== fNode || s.focusOffset !== fOff) {   // the browser kept it inside one line: let it span
+    spanOn(); try { s.setBaseAndExtent(aNode, aOff, fNode, fOff); } catch (e) {}
+  }
+}
+document.addEventListener('selectionchange', () => {
+  if (!spanMode || xs.on) return;
+  const s = getSelection();
+  if (!s.rangeCount || s.isCollapsed || fieldOf(s.anchorNode) === fieldOf(s.focusNode)) spanOff();
+});
 // the caret position under a point, or the nearest line edge when the point is in a gap between lines
 function caretAt(x, y) {
   let node = null, off = 0;
@@ -3088,10 +3115,11 @@ function caretAt(x, y) {
 }
 function extendTo(pt) {
   if (!xs.anchor || !pt) return;
-  try { getSelection().setBaseAndExtent(xs.anchor.node, xs.anchor.off, pt.node, pt.off); } catch (e) {}
+  setSpan(xs.anchor.node, xs.anchor.off, pt.node, pt.off);
 }
 document.addEventListener('mousedown', e => {
   if (e.button !== 0 || pr.el || !paper.contains(e.target) || e.altKey || e.metaKey || e.ctrlKey) return;
+  if (spanMode && !e.shiftKey) spanOff();
   const pt = caretAt(e.clientX, e.clientY); if (!pt) return;
   xs.x = e.clientX; xs.y = e.clientY;
   const sel = getSelection();
@@ -3123,10 +3151,18 @@ document.addEventListener('mouseup', () => {
   if (xs.raf) { cancelAnimationFrame(xs.raf); xs.raf = 0; }
   if (xs.crossed) xsTick();
   xs.on = false;
+  const s = getSelection(); if (spanMode && (!s.rangeCount || s.isCollapsed || fieldOf(s.anchorNode) === fieldOf(s.focusNode))) spanOff();
 });
 // keyboard: Shift+↑/↓ steps into the next line when the selection reaches the edge of one;
 // Shift+Ctrl/⌘+Home/End (and Shift+⌘+↑/↓ on Mac) select to the start or end of the script
 document.addEventListener('keydown', e => {
+  if (spanMode && !e.shiftKey && /^(Arrow(Up|Down|Left|Right)|Home|End|PageUp|PageDown|Tab|Escape)$/.test(e.key)) {
+    e.preventDefault(); e.stopPropagation();
+    const sel = getSelection(), r = sel.getRangeAt(0), back = /Up|Left|Home|PageUp/.test(e.key) !== (cur() && paper.dir === 'rtl' && /Left|Right/.test(e.key));
+    const node = back ? r.startContainer : r.endContainer, off = back ? r.startOffset : r.endOffset;
+    sel.collapse(node, off); spanOff();
+    return;
+  }
   if (!e.shiftKey || e.altKey || pr.el) return;
   const sel = getSelection(); if (!sel.rangeCount) return;
   const f = fieldOf(sel.focusNode); if (!f || !fieldOf(sel.anchorNode)) return;

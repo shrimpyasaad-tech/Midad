@@ -3032,6 +3032,110 @@ function renderFindList() {
 function markFindList() { fnd.el.querySelectorAll('.fb-item').forEach(n => n.classList.toggle('cur', +n.dataset.k === fnd.cur)); const c = fnd.el.querySelector('.fb-item.cur'); if (c) c.scrollIntoView({ block: 'nearest' }); }
 
 /* ================= select all, copy, cut and delete across lines ================= */
+/* ---------- selecting across lines ----------
+   Every line is its own editable box, and browsers keep a mouse or Shift+arrow selection inside the box where it
+   started. These handlers carry it across lines: drag, Shift+click, Shift+↑/↓, and Shift+Ctrl/⌘+Home/End. */
+const xs = { on: false, crossed: false, anchor: null, x: 0, y: 0, raf: 0, scroll: 0 };
+const fieldOf = n => { const el = n && (n.nodeType === 1 ? n : n.parentElement); const f = el && el.closest('[contenteditable]'); return f && f.isContentEditable && paper.contains(f) && !f.closest('.pgsp') ? f : null; };
+// the caret position under a point, or the nearest line edge when the point is in a gap between lines
+function caretAt(x, y) {
+  let node = null, off = 0;
+  if (document.caretPositionFromPoint) { const c = document.caretPositionFromPoint(x, y); if (c) { node = c.offsetNode; off = c.offset; } }
+  else if (document.caretRangeFromPoint) { const r = document.caretRangeFromPoint(x, y); if (r) { node = r.startContainer; off = r.startOffset; } }
+  const sp = node && (node.nodeType === 1 ? node : node.parentElement).closest('.pgsp');
+  if (sp) { node = sp.parentNode; off = [...node.childNodes].indexOf(sp) + 1; }
+  const f = fieldOf(node);
+  if (f) return { node, off, f };
+  const fs = editableFields(); if (!fs.length) return null;
+  let best = null, bd = Infinity;
+  for (const g of fs) { const r = g.getBoundingClientRect(); const d = y < r.top ? r.top - y : y > r.bottom ? y - r.bottom : 0; if (d < bd) { bd = d; best = g; if (!d) break; } }
+  const r = best.getBoundingClientRect();
+  return y < r.top + r.height / 2 && (y < r.top) ? { node: best, off: 0, f: best } : { node: best, off: best.childNodes.length, f: best };
+}
+function extendTo(pt) {
+  if (!xs.anchor || !pt) return;
+  try { getSelection().setBaseAndExtent(xs.anchor.node, xs.anchor.off, pt.node, pt.off); } catch (e) {}
+}
+document.addEventListener('mousedown', e => {
+  if (e.button !== 0 || pr.el || !paper.contains(e.target) || e.altKey || e.metaKey || e.ctrlKey) return;
+  const pt = caretAt(e.clientX, e.clientY); if (!pt) return;
+  xs.x = e.clientX; xs.y = e.clientY;
+  const sel = getSelection();
+  if (e.shiftKey && sel.rangeCount && fieldOf(sel.anchorNode)) {
+    // Shift+click: extend from where the selection started, even into another line
+    const a = { node: sel.anchorNode, off: sel.anchorOffset, f: fieldOf(sel.anchorNode) };
+    if (a.f !== pt.f) { e.preventDefault(); xs.anchor = a; extendTo(pt); xs.on = true; xs.crossed = true; return; }
+  }
+  if (e.detail > 1) return;   // leave double and triple clicks to the browser
+  xs.on = true; xs.crossed = false; xs.anchor = pt;
+}, true);
+function xsTick() {
+  xs.raf = 0; if (!xs.on) return;
+  const pt = caretAt(xs.x, xs.y);
+  if (pt && (xs.crossed || pt.f !== xs.anchor.f)) { xs.crossed = true; extendTo(pt); }
+  // scroll the page while dragging near the top or bottom edge
+  const d = $('#desk').getBoundingClientRect(), edge = 48;
+  xs.scroll = xs.y < d.top + edge ? -Math.ceil((d.top + edge - xs.y) / 3) : xs.y > d.bottom - edge ? Math.ceil((xs.y - d.bottom + edge) / 3) : 0;
+  if (xs.scroll) { $('#desk').scrollTop += xs.scroll; xs.raf = requestAnimationFrame(xsTick); }
+}
+document.addEventListener('mousemove', e => {
+  if (!xs.on) return;
+  if (!(e.buttons & 1)) { xs.on = false; return; }
+  xs.x = e.clientX; xs.y = e.clientY;
+  if (!xs.raf) xs.raf = requestAnimationFrame(xsTick);
+});
+document.addEventListener('mouseup', () => {
+  if (!xs.on) return;
+  if (xs.raf) { cancelAnimationFrame(xs.raf); xs.raf = 0; }
+  if (xs.crossed) xsTick();
+  xs.on = false;
+});
+// keyboard: Shift+↑/↓ steps into the next line when the selection reaches the edge of one;
+// Shift+Ctrl/⌘+Home/End (and Shift+⌘+↑/↓ on Mac) select to the start or end of the script
+document.addEventListener('keydown', e => {
+  if (!e.shiftKey || e.altKey || pr.el) return;
+  const sel = getSelection(); if (!sel.rangeCount) return;
+  const f = fieldOf(sel.focusNode); if (!f || !fieldOf(sel.anchorNode)) return;
+  const mod = e.metaKey || e.ctrlKey, fs = editableFields();
+  const toEnd = (mod && e.key === 'End') || (e.metaKey && e.key === 'ArrowDown'), toStart = (mod && e.key === 'Home') || (e.metaKey && e.key === 'ArrowUp');
+  if (toEnd || toStart) {
+    e.preventDefault(); e.stopPropagation();
+    const g = toEnd ? fs[fs.length - 1] : fs[0];
+    xs.anchor = { node: sel.anchorNode, off: sel.anchorOffset }; extendTo({ node: g, off: toEnd ? g.childNodes.length : 0 });
+    return;
+  }
+  if (mod || (e.key !== 'ArrowDown' && e.key !== 'ArrowUp')) return;
+  const down = e.key === 'ArrowDown', before = [sel.focusNode, sel.focusOffset];
+  const cr = (() => { const r = document.createRange(); try { r.setStart(sel.focusNode, sel.focusOffset); } catch (er) { return null; } const rs = r.getClientRects(); return rs.length ? rs[0] : null; })();
+  const anchor = { node: sel.anchorNode, off: sel.anchorOffset };
+  if (fieldOf(sel.anchorNode) !== f) {
+    // already spanning lines: move the selection's end one line up or down ourselves
+    e.preventDefault(); e.stopPropagation();
+    const fr = f.getBoundingClientRect(), r0 = cr || { left: fr.left, top: fr.top, bottom: fr.bottom, height: 0 };
+    const lh = r0.height || parseFloat(getComputedStyle(f).lineHeight) || 16;
+    let pt = caretAt(r0.left, down ? r0.bottom + lh * 0.6 : r0.top - lh * 0.6);
+    if (pt && pt.node === sel.focusNode && pt.off === sel.focusOffset) { const k = fs.indexOf(f), g = fs[k + (down ? 1 : -1)]; if (g) pt = { node: g, off: down ? 0 : g.childNodes.length }; }
+    xs.anchor = anchor; extendTo(pt);
+    const ff = fieldOf(getSelection().focusNode); if (ff) { const vr = ff.getBoundingClientRect(), d = $('#desk').getBoundingClientRect(); if (vr.bottom > d.bottom - 20 || vr.top < d.top + 20) ff.scrollIntoView({ block: 'nearest' }); }
+    return;
+  }
+  setTimeout(() => {
+    const s2 = getSelection();
+    if (s2.focusNode !== before[0] || s2.focusOffset !== before[1]) {
+      // the browser moved within the line; if it only reached the line's edge, the next press crosses over
+      return;
+    }
+    const k = fs.indexOf(f), g = fs[k + (down ? 1 : -1)];
+    if (!g) return;
+    const gr = g.getBoundingClientRect(), x = cr ? cr.left : (down ? gr.left : gr.right);
+    let pt = caretAt(Math.min(Math.max(x, gr.left + 1), gr.right - 1), down ? gr.top + 4 : gr.bottom - 4);
+    if (!pt || pt.f !== g) pt = { node: g, off: down ? 0 : g.childNodes.length };
+    xs.anchor = anchor; extendTo(pt);
+    const vr = g.getBoundingClientRect(), d = $('#desk').getBoundingClientRect();
+    if (vr.bottom > d.bottom - 20 || vr.top < d.top + 20) g.scrollIntoView({ block: 'nearest' });
+  }, 0);
+}, true);
+
 document.addEventListener('copy', e => { const segs = multiSel(); if (!segs) return; e.preventDefault(); e.clipboardData.setData('text/plain', selText(segs)); });
 document.addEventListener('cut', e => { const segs = multiSel(); if (!segs) return; e.preventDefault(); e.clipboardData.setData('text/plain', selText(segs)); deleteSel(segs); });
 document.addEventListener('paste', e => {

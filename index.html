@@ -1943,6 +1943,12 @@ paper.addEventListener('input', e => {
       }
       fmtPend = null;
     }
+    // the Mac (and some keyboards) swap typed quotes for curly ones, but only some of the time, and curly quotes
+    // point the wrong way on right-to-left pages; keep the plain screenplay quotes " and ' (same length, so nothing shifts)
+    if (/[“”„‟‘’‚‛]/.test(el[f])) {
+      const q = el[f].replace(/[“”„‟]/g, '"').replace(/[‘’‚‛]/g, "'");
+      if (q !== el[f]) { const off = getCaret(t); el[f] = q; setFieldContent(t, el, f); setCaret(t, off, true); }
+    }
     const fixed = fixAllah(el[f], false);
     if (fixed !== el[f]) {
       const off = getCaret(t), newOff = fixAllah(el[f].slice(0, off), false).length + (off - el[f].slice(0, off).length);
